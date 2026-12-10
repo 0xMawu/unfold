@@ -1,0 +1,56 @@
+# Production-style stack on one machine: Postgres, the API, a background worker and the web app.
+#   cp .env.example .env   # then fill in JWT_SECRET (and optionally ANTHROPIC_API_KEY, GOOGLE_CLIENT_ID)
+#   docker compose up -d --build
+# The app is then on http://localhost:3000. Put a TLS-terminating proxy (Caddy, Nginx, a load balancer) in front
+# of port 3000 for a public deployment, and set COOKIE_SECURE=true.
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: arch3d
+      POSTGRES_USER: arch3d
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U arch3d -d arch3d"]
+      interval: 5s
+      retries: 20
+    restart: unless-stopped
+
+  backend: &backend
+    build: ./backend
+    env_file: .env
+    environment:
+      APP_ENV: production
+      DATABASE_URL: postgresql+psycopg://arch3d:${POSTGRES_PASSWORD}@db:5432/arch3d
+      JOB_RUNNER: worker
+      STORAGE_DIR: /app/data/files
+      CORS_ORIGINS: '["${PUBLIC_URL:-http://localhost:3000}"]'
+    volumes: [files:/app/data]
+    depends_on:
+      db: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health')"]
+      interval: 10s
+      retries: 10
+    restart: unless-stopped
+
+  worker:
+    <<: *backend
+    command: ["python", "-m", "app.worker"]
+    healthcheck: { disable: true }
+    depends_on:
+      backend: { condition: service_healthy }  # the API runs the database migrations first
+
+  frontend:
+    build:
+      context: ./frontend
+      args: { API_ORIGIN: "http://backend:8000" }
+    ports: ["3000:3000"]
+    depends_on:
+      backend: { condition: service_healthy }
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  files:
